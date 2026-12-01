@@ -43,8 +43,10 @@ install or build hooks). Once committed and pushed to the remote repository, it 
 be installed in OpenChamber 2.7.2 from the root GitHub URL
 `https://github.com/littlekey/opencode-bcp.git` (or with an optional `#<branch-or-tag>`
 ref; subdirectory URL syntax is not supported, and remote URLs are unavailable until
-the commit is pushed). The OpenCode V2 plugin runtime requires Linux/glibc Bun
-(archive file locking uses `bun:ffi`): `openchamber/plugin/index.mjs` loads
+the commit is pushed). The OpenCode V2 plugin runtime requires Bun on Linux/glibc
+or macOS (archive locking and atomic publication use `bun:ffi`; macOS uses
+`libSystem.B.dylib` and `/usr/sbin/lsof` for default-mode own-process listener
+discovery): `openchamber/plugin/index.mjs` loads
 `file-archive.js` under Bun and delegates operator configuration loading to the
 Node-safe `openchamber/plugin/operator-options.mjs` (sharing
 `openchamber/plugin/private-options.mjs`). Operator authority comes solely from the
@@ -116,8 +118,9 @@ loader returns — including `{}`, `false`, or any other object — goes through
 strict operator path and is denied if it does not validate.
 
 - The connection is self-derived: the plugin accepts exactly one loopback
-  LISTEN socket owned by its own process (`/proc/self/net/tcp{,6}` cross-checked
-  against `/proc/self/fd`); zero or several distinct candidates are refused
+  LISTEN socket owned by its own process (Linux: `/proc/self/net/tcp{,6}`
+  cross-checked against `/proc/self/fd`; macOS: `/usr/sbin/lsof` restricted to
+  the current PID and TCP LISTEN sockets); zero or several distinct candidates are refused
   (`no_listener` / `ambiguous_listener` deny). Credentials come only from the
   process's own environment (`OPENCODE_PASSWORD`, then
   `OPENCODE_SERVER_PASSWORD`); no URL or credential is ever taken from tool

@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync, readlinkSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 
 /** Connection to the OpenCode server this plugin instance runs inside.
  * Derived only from the process's own listening sockets and environment;
@@ -23,6 +24,8 @@ export type SelfConnectionDeps = {
   listFds?: () => Array<{ link: string }>
   env?: Record<string, string | undefined>
   pid?: number
+  platform?: NodeJS.Platform
+  runLsof?: (command: string, args: string[]) => { status: number | null; stdout: string }
 }
 
 const IPV4_LOOPBACK = "0100007F" // 127.0.0.1 in /proc/net/tcp byte order
@@ -48,6 +51,41 @@ function parseListeners(text: string): Listener[] {
   return out
 }
 
+function darwinCandidates(pid: number, run: NonNullable<SelfConnectionDeps["runLsof"]>): Set<string> {
+  const candidates = new Set<string>()
+  try {
+    // -a intersects PID and network selections; field records are NUL-delimited.
+    // Selecting field T enables all TCP info; -Ts must follow -F to retain
+    // only TST=LISTEN rather than additional TQR/TQS/etc. fields.
+    const result = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-F0pfPnT", "-Ts"])
+    if (result.status !== 0) return candidates
+    let owner = ""
+    let file: Map<string, string> | undefined
+    let valid = true
+    const flush = () => {
+      if (!file || !valid || owner !== String(pid) || !/^\d+$/.test(file.get("f") ?? "") ||
+        file.get("P") !== "TCP" || file.get("T") !== "ST=LISTEN") return
+      const match = /^(127\.0\.0\.1|\[::1\]):([0-9]+)$/.exec(file.get("n") ?? "")
+      if (!match) return
+      const port = Number(match[2])
+      if (Number.isInteger(port) && port > 0 && port <= 65535) candidates.add(`http://${match[1]}:${port}`)
+    }
+    for (const field of result.stdout.split(/[\0\n]/)) {
+      if (!field) continue
+      const key = field[0]!
+      const value = field.slice(1)
+      if (key === "p") { flush(); file = undefined; owner = value }
+      else if (key === "f") { flush(); file = new Map([[key, value]]); valid = true }
+      else if (file && ["P", "n", "T"].includes(key)) {
+        if (file.has(key)) valid = false
+        file.set(key, value)
+      }
+    }
+    flush()
+  } catch { /* unavailable probe: fail closed */ }
+  return candidates
+}
+
 /** Derive the loopback connection for THIS server process.
  * Exactly one loopback LISTEN socket owned by the process is accepted;
  * zero or several distinct candidates are refused, never guessed.
@@ -63,21 +101,32 @@ export function deriveLoopbackConnection(deps: SelfConnectionDeps = {}): Loopbac
     return links
   })
   const env = deps.env ?? process.env
-  const socketInodes = new Set<string>()
-  for (const { link } of listFds()) {
-    const match = /^socket:\[(\d+)\]$/.exec(link)
-    if (match) socketInodes.add(match[1]!)
-  }
-  const candidates = new Set<string>()
-  for (const { ipv6, text } of [
-    { ipv6: false, text: readProcFile("/proc/self/net/tcp") },
-    { ipv6: true, text: readProcFile("/proc/self/net/tcp6") },
-  ]) {
-    for (const listener of parseListeners(text)) {
-      if (listener.address !== (ipv6 ? IPV6_LOOPBACK : IPV4_LOOPBACK)) continue
-      if (!socketInodes.has(listener.inode)) continue
-      candidates.add(ipv6 ? `http://[::1]:${listener.port}` : `http://127.0.0.1:${listener.port}`)
+  const pid = deps.pid ?? process.pid
+  const platform = deps.platform ?? process.platform
+  let candidates: Set<string>
+  if (platform === "darwin") {
+    candidates = darwinCandidates(pid, deps.runLsof ?? ((command, args) => spawnSync(command, args, {
+      encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024,
+    })))
+  } else if (platform === "linux") {
+    const socketInodes = new Set<string>()
+    for (const { link } of listFds()) {
+      const match = /^socket:\[(\d+)\]$/.exec(link)
+      if (match) socketInodes.add(match[1]!)
     }
+    candidates = new Set<string>()
+    for (const { ipv6, text } of [
+      { ipv6: false, text: readProcFile("/proc/self/net/tcp") },
+      { ipv6: true, text: readProcFile("/proc/self/net/tcp6") },
+    ]) {
+      for (const listener of parseListeners(text)) {
+        if (listener.address !== (ipv6 ? IPV6_LOOPBACK : IPV4_LOOPBACK)) continue
+        if (!socketInodes.has(listener.inode)) continue
+        candidates.add(ipv6 ? `http://[::1]:${listener.port}` : `http://127.0.0.1:${listener.port}`)
+      }
+    }
+  } else {
+    candidates = new Set<string>()
   }
   if (candidates.size === 0) throw new SelfConnectionError("no_listener")
   if (candidates.size > 1) throw new SelfConnectionError("ambiguous_listener")
@@ -86,5 +135,5 @@ export function deriveLoopbackConnection(deps: SelfConnectionDeps = {}): Loopbac
   // using a custom username cannot be self-derived and stays fail-closed.
   const password = env.OPENCODE_PASSWORD || env.OPENCODE_SERVER_PASSWORD
   if (password) headers.Authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
-  return { baseUrl: [...candidates][0]!, headers, serverPid: deps.pid ?? process.pid }
+  return { baseUrl: [...candidates][0]!, headers, serverPid: pid }
 }

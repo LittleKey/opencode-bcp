@@ -33,7 +33,7 @@ node scripts/install-file-archive.mjs \
 
 ### 3. OpenChamber 2.7.2 GitHub URL 扩展（根包 `2.2.0`，主选扩展通道）
 
-仓库根 `package.json`（`version: "2.2.0"`）直接声明 OpenChamber 2.7.2 扩展元数据（固定 `panel.id: "bcp-file-archive"`，`opencodePlugin: "openchamber/plugin"`），并随仓库提交预构建的 `openchamber/plugin/`（无 `postinstall` 或在线构建钩子）：
+仓库根 `package.json`（`version: "2.2.2"`）直接声明 OpenChamber 2.7.2 扩展元数据（固定 `panel.id: "bcp-file-archive"`，`opencodePlugin: "openchamber/plugin"`），并随仓库提交预构建的 `openchamber/plugin/`（无 `postinstall` 或在线构建钩子）：
 
 - **构建与新鲜度校验**：
   ```bash
@@ -44,7 +44,7 @@ node scripts/install-file-archive.mjs \
   - 将包含根 `package.json` 与 `openchamber/plugin/` 的发布版本提交并推送到 GitHub 后，在 OpenChamber 2.7.2 中使用仓库根 Git URL 安装（仅支持仓库根与可选 `#<branch-or-tag>` 分支/标签引用，**不支持子目录语法**；在未推送至远端前，远端 URL 尚不可用）：
     `https://github.com/littlekey/opencode-bcp.git`（或 `https://github.com/littlekey/opencode-bcp.git#<branch-or-tag>`）
 - **运行态依赖与外部算子环境变量（`BCP_OPERATOR_OPTIONS`）**：
-  - OpenCode V2 插件运行态需在 Linux/glibc Bun 下执行（归档锁核心依赖 `bun:ffi`）。扩展入口 `openchamber/plugin/index.mjs` 在 Bun 运行态加载预构建的 `file-archive.js`，并委托 Node 兼容的 `openchamber/plugin/operator-options.mjs`（与独立安装器/离线打包器共用 `openchamber/plugin/private-options.mjs`）读取进程环境变量 `BCP_OPERATOR_OPTIONS`。
+  - OpenCode V2 插件运行态使用 Linux/glibc 或 macOS 上的 Bun（归档锁与原子发布依赖 `bun:ffi`；macOS 使用系统自带的 `libSystem.B.dylib`，默认模式通过 `/usr/sbin/lsof` 识别当前进程的回环监听端口）。扩展入口 `openchamber/plugin/index.mjs` 在 Bun 运行态加载预构建的 `file-archive.js`，并委托 Node 兼容的 `openchamber/plugin/operator-options.mjs`（与独立安装器/离线打包器共用 `openchamber/plugin/private-options.mjs`）读取进程环境变量 `BCP_OPERATOR_OPTIONS`。
   - 未设置 `BCP_OPERATOR_OPTIONS` 时，`loadOperatorOptions()` 返回 `undefined`（声明源缺席）——此时 `bcp_save` 进入固定的**默认模式**（零配置可用，见实现说明"Default mode"节；关闭方法：将 `BCP_OPERATOR_OPTIONS` 指向包含 `{"enabled": false}` 的现有私有文件）。任何宿主侧普通插件 options 均无法绕过该加载器，声明源返回的任何值（包括 `{}`）都走严格校验路径并在校验失败时拒绝。
   - 设置 `BCP_OPERATOR_OPTIONS=/absolute/private-operator/options.json` 时，该路径必须是位于扩展包目录及所有 `taskScopes[].directory` 任务树之外的规范化绝对路径，父目录须为当前用户私有（`0700` / 无组或其他用户权限）且所有祖先目录通过非符号链接的当前用户或 root 受控粘滞目录检查，`options.json` 本身须为当前用户私有单硬链接普通文件（`0600`、`nlink === 1`、非符号链接、≤ 1 MiB），且其中必填的 `taskScopes` 数组与规范化绝对路径 `policyFile` 也必须位于扩展包目录及所有 `taskScopes[].directory` 之外。
 - **上游更新语义（OpenChamber 2.7.2）**：

@@ -17,6 +17,7 @@ import {
   closeSync,
 } from "node:fs"
 import { dlopen, FFIType } from "bun:ffi"
+import { nativeLibraryPath, LOCK_EX, LOCK_NB, LOCK_UN } from "./native"
 import {
   encodeImmutablePayload,
   payloadBytesEqual,
@@ -124,15 +125,11 @@ export function bbV1Root(): string {
 
 // ---- 内核 flock（bun:ffi dlopen libc；P10：进程死亡自动释放，无接管/回收路径） ----
 
-const LOCK_EX = 2
-const LOCK_UN = 1
-const LOCK_NB = 4
-
 let flockFn: ((fd: number, op: number) => number) | null | undefined
 function getFlock(): ((fd: number, op: number) => number) | null {
   if (flockFn !== undefined) return flockFn
   try {
-    const lib = dlopen("libc.so.6", {
+    const lib = dlopen(nativeLibraryPath(), {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     })
     flockFn = lib.symbols.flock

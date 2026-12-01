@@ -1,4 +1,4 @@
-import { dlopen, FFIType } from "bun:ffi"
+import { loadArchiveNative, LOCK_EX, LOCK_NB, LOCK_UN } from "../native"
 import { constants as C, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
@@ -14,10 +14,7 @@ type StoredOrigin = HandoffOrigin | HistoricalSubmittedOrigin
 type Part = { ordinal: number; file: string; bytes: number; hash: string }
 type Meta = { schema: "bcp.handoff.v1"; taskId: string; origin: StoredOrigin; observedAt: number; algorithm: "sha256-ordered-manifest-v1"; version: string; fullhash: string; bytes: number; parts: Part[] }
 const queues = new Map<string, Promise<void>>()
-const libc = dlopen("libc.so.6", {
-  flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  renameat2: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
-})
+const native = loadArchiveNative()
 const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex")
 const component = (s: string) => "id-" + Buffer.from(s, "utf8").toString("hex")
 const originKey = (o: StoredOrigin) => component(JSON.stringify([o.kind, o.messageId, o.kind === "submitted-content" ? o.toolCallId : null]))
@@ -190,7 +187,7 @@ export async function archiveHandoff(binding: HandoffBinding, record: HandoffRec
     ancestors(binding.taskRoot)
     fd = openSync(lock, C.O_RDWR | C.O_CREAT | C.O_NOFOLLOW, 0o600)
     safe(lock, "file")
-    await acquireLock(() => libc.symbols.flock(fd!, 2 | 4))
+    await acquireLock(() => native.flock(fd!, LOCK_EX | LOCK_NB))
     locked = true
     if (options?.signal?.aborted) return skip("cancelled")
     if (options?.recheck && await options.recheck() !== true) return skip("recheck")
@@ -243,7 +240,7 @@ export async function archiveHandoff(binding: HandoffBinding, record: HandoffRec
         if (options?.signal?.aborted) return skip("cancelled")
         if (options?.recheck && await options.recheck() !== true) return skip("recheck")
         if (options?.signal?.aborted) return skip("cancelled")
-        if (libc.symbols.renameat2(-100, Buffer.from(tmp + "\0"), -100, Buffer.from(target + "\0"), 1) !== 0) throw new Error("archive_publish_conflict")
+        if (native.renameNoReplace(tmp, target) !== 0) throw new Error("archive_publish_conflict")
         // The immutable record is already visible; do not report a failed write
         // (and invite an unsafe resubmission) if subsequent durability work fails.
         try { syncDir(message) } catch { indexStale = true }
@@ -253,7 +250,7 @@ export async function archiveHandoff(binding: HandoffBinding, record: HandoffRec
     try { updateIndex(root, binding.taskId, indexTmp, persisted) } catch { return { ...result, indexStale: true } }
     return indexStale ? { ...result, indexStale: true } : result
   } finally {
-    if (fd !== undefined) { if (locked) libc.symbols.flock(fd, 8); closeSync(fd) }
+    if (fd !== undefined) { if (locked) native.flock(fd, LOCK_UN); closeSync(fd) }
     release()
     if (queues.get(binding.taskRoot) === current) queues.delete(binding.taskRoot)
   }

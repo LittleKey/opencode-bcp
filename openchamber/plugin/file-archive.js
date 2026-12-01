@@ -21164,8 +21164,42 @@ function bigint3(params) {
 function date4(params) {
   return _coercedDate(ZodDate, params);
 }
-// src/archive/index.ts
+// src/native.ts
 import { dlopen, FFIType } from "bun:ffi";
+var LOCK_EX = 2;
+var LOCK_NB = 4;
+var LOCK_UN = 8;
+function nativeLibraryPath(platform = process.platform) {
+  if (platform === "darwin")
+    return "/usr/lib/libSystem.B.dylib";
+  if (platform === "linux")
+    return "libc.so.6";
+  throw new Error(`unsupported_native_platform: ${platform}`);
+}
+function loadArchiveNative(platform = process.platform, open2 = dlopen) {
+  const library = nativeLibraryPath(platform);
+  const flock = { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 };
+  if (platform === "darwin") {
+    const lib2 = open2(library, {
+      flock,
+      renamex_np: { args: [FFIType.cstring, FFIType.cstring, FFIType.u32], returns: FFIType.i32 }
+    });
+    return {
+      flock: lib2.symbols.flock,
+      renameNoReplace: (from, to) => lib2.symbols.renamex_np(Buffer.from(from + "\x00"), Buffer.from(to + "\x00"), 4)
+    };
+  }
+  const lib = open2(library, {
+    flock,
+    renameat2: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 }
+  });
+  return {
+    flock: lib.symbols.flock,
+    renameNoReplace: (from, to) => lib.symbols.renameat2(-100, Buffer.from(from + "\x00"), -100, Buffer.from(to + "\x00"), 1)
+  };
+}
+
+// src/archive/index.ts
 import { constants as C, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { createHash, randomUUID } from "crypto";
@@ -21182,10 +21216,7 @@ async function acquireLock(tryAcquire, timeoutMs = 5000) {
 
 // src/archive/index.ts
 var queues = new Map;
-var libc = dlopen("libc.so.6", {
-  flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  renameat2: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 }
-});
+var native = loadArchiveNative();
 var hash2 = (data) => createHash("sha256").update(data).digest("hex");
 var component = (s) => "id-" + Buffer.from(s, "utf8").toString("hex");
 var originKey = (o) => component(JSON.stringify([o.kind, o.messageId, o.kind === "submitted-content" ? o.toolCallId : null]));
@@ -21410,7 +21441,7 @@ async function archiveHandoff(binding, record2, options) {
     ancestors(binding.taskRoot);
     fd = openSync(lock, C.O_RDWR | C.O_CREAT | C.O_NOFOLLOW, 384);
     safe(lock, "file");
-    await acquireLock(() => libc.symbols.flock(fd, 2 | 4));
+    await acquireLock(() => native.flock(fd, LOCK_EX | LOCK_NB));
     locked = true;
     if (options?.signal?.aborted)
       return skip("cancelled");
@@ -21472,7 +21503,7 @@ async function archiveHandoff(binding, record2, options) {
           return skip("recheck");
         if (options?.signal?.aborted)
           return skip("cancelled");
-        if (libc.symbols.renameat2(-100, Buffer.from(tmp + "\x00"), -100, Buffer.from(target + "\x00"), 1) !== 0)
+        if (native.renameNoReplace(tmp, target) !== 0)
           throw new Error("archive_publish_conflict");
         try {
           syncDir(message);
@@ -21493,7 +21524,7 @@ async function archiveHandoff(binding, record2, options) {
   } finally {
     if (fd !== undefined) {
       if (locked)
-        libc.symbols.flock(fd, 8);
+        native.flock(fd, LOCK_UN);
       closeSync(fd);
     }
     release();
@@ -21559,6 +21590,7 @@ function readOperatorPolicy(path, expected) {
 
 // src/adapters/v2/self-connection.ts
 import { readFileSync as readFileSync2, readdirSync as readdirSync2, readlinkSync } from "fs";
+import { spawnSync } from "child_process";
 
 class SelfConnectionError extends Error {
   reason;
@@ -21592,6 +21624,48 @@ function parseListeners(text) {
   }
   return out;
 }
+function darwinCandidates(pid, run) {
+  const candidates = new Set;
+  try {
+    const result = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-F0pfPnT", "-Ts"]);
+    if (result.status !== 0)
+      return candidates;
+    let owner = "";
+    let file2;
+    let valid = true;
+    const flush = () => {
+      if (!file2 || !valid || owner !== String(pid) || !/^\d+$/.test(file2.get("f") ?? "") || file2.get("P") !== "TCP" || file2.get("T") !== "ST=LISTEN")
+        return;
+      const match = /^(127\.0\.0\.1|\[::1\]):([0-9]+)$/.exec(file2.get("n") ?? "");
+      if (!match)
+        return;
+      const port = Number(match[2]);
+      if (Number.isInteger(port) && port > 0 && port <= 65535)
+        candidates.add(`http://${match[1]}:${port}`);
+    };
+    for (const field of result.stdout.split(/[\0\n]/)) {
+      if (!field)
+        continue;
+      const key = field[0];
+      const value = field.slice(1);
+      if (key === "p") {
+        flush();
+        file2 = undefined;
+        owner = value;
+      } else if (key === "f") {
+        flush();
+        file2 = new Map([[key, value]]);
+        valid = true;
+      } else if (file2 && ["P", "n", "T"].includes(key)) {
+        if (file2.has(key))
+          valid = false;
+        file2.set(key, value);
+      }
+    }
+    flush();
+  } catch {}
+  return candidates;
+}
 function deriveLoopbackConnection(deps = {}) {
   const readProcFile = deps.readProcFile ?? ((path) => readFileSync2(path, "utf8"));
   const listFds = deps.listFds ?? (() => {
@@ -21604,24 +21678,37 @@ function deriveLoopbackConnection(deps = {}) {
     return links;
   });
   const env = deps.env ?? process.env;
-  const socketInodes = new Set;
-  for (const { link } of listFds()) {
-    const match = /^socket:\[(\d+)\]$/.exec(link);
-    if (match)
-      socketInodes.add(match[1]);
-  }
-  const candidates = new Set;
-  for (const { ipv6: ipv63, text } of [
-    { ipv6: false, text: readProcFile("/proc/self/net/tcp") },
-    { ipv6: true, text: readProcFile("/proc/self/net/tcp6") }
-  ]) {
-    for (const listener of parseListeners(text)) {
-      if (listener.address !== (ipv63 ? IPV6_LOOPBACK : IPV4_LOOPBACK))
-        continue;
-      if (!socketInodes.has(listener.inode))
-        continue;
-      candidates.add(ipv63 ? `http://[::1]:${listener.port}` : `http://127.0.0.1:${listener.port}`);
+  const pid = deps.pid ?? process.pid;
+  const platform = deps.platform ?? process.platform;
+  let candidates;
+  if (platform === "darwin") {
+    candidates = darwinCandidates(pid, deps.runLsof ?? ((command, args) => spawnSync(command, args, {
+      encoding: "utf8",
+      timeout: 5000,
+      maxBuffer: 1024 * 1024
+    })));
+  } else if (platform === "linux") {
+    const socketInodes = new Set;
+    for (const { link } of listFds()) {
+      const match = /^socket:\[(\d+)\]$/.exec(link);
+      if (match)
+        socketInodes.add(match[1]);
     }
+    candidates = new Set;
+    for (const { ipv6: ipv63, text } of [
+      { ipv6: false, text: readProcFile("/proc/self/net/tcp") },
+      { ipv6: true, text: readProcFile("/proc/self/net/tcp6") }
+    ]) {
+      for (const listener of parseListeners(text)) {
+        if (listener.address !== (ipv63 ? IPV6_LOOPBACK : IPV4_LOOPBACK))
+          continue;
+        if (!socketInodes.has(listener.inode))
+          continue;
+        candidates.add(ipv63 ? `http://[::1]:${listener.port}` : `http://127.0.0.1:${listener.port}`);
+      }
+    }
+  } else {
+    candidates = new Set;
   }
   if (candidates.size === 0)
     throw new SelfConnectionError("no_listener");
@@ -21631,7 +21718,7 @@ function deriveLoopbackConnection(deps = {}) {
   const password = env.OPENCODE_PASSWORD || env.OPENCODE_SERVER_PASSWORD;
   if (password)
     headers.Authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
-  return { baseUrl: [...candidates][0], headers, serverPid: deps.pid ?? process.pid };
+  return { baseUrl: [...candidates][0], headers, serverPid: pid };
 }
 
 // src/adapters/v2/file-archive.ts

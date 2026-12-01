@@ -33,8 +33,8 @@ bun run build
 
 完整安装与扩展部署步骤见 [INSTALL.md](INSTALL.md)：
 
-- **OpenChamber 2.7.2 GitHub URL 扩展（`2.2.0` 根包直连，提交并推送发布版本后远端可用）**：
-  - 仓库根 `package.json`（`2.2.0`）声明 `openchamber` 元数据（`panel.id: "bcp-file-archive"`，`opencodePlugin: "openchamber/plugin"`），并随库提交预构建插件包 `openchamber/plugin/`（无安装/构建钩子；用 `bun run build:openchamber` 更新、`bun run check:openchamber` 校验产物新鲜度）。OpenCode 插件运行态需 Linux/glibc Bun（归档锁核心使用 `bun:ffi`），`openchamber/plugin/index.mjs` 调用 Node 兼容的 `openchamber/plugin/operator-options.mjs`（共用 `private-options.mjs`）加载外部算子配置。
+- **OpenChamber 2.7.2 GitHub URL 扩展（`2.2.2` 根包直连，提交并推送发布版本后远端可用）**：
+  - 仓库根 `package.json`（`2.2.2`）声明 `openchamber` 元数据（`panel.id: "bcp-file-archive"`，`opencodePlugin: "openchamber/plugin"`），并随库提交预构建插件包 `openchamber/plugin/`（无安装/构建钩子；用 `bun run build:openchamber` 更新、`bun run check:openchamber` 校验产物新鲜度）。OpenCode 插件运行态使用 Linux/glibc 或 macOS 上的 Bun（归档锁与原子发布使用 `bun:ffi`；macOS 默认模式还使用系统自带的 `/usr/sbin/lsof`），`openchamber/plugin/index.mjs` 调用 Node 兼容的 `openchamber/plugin/operator-options.mjs`（共用 `private-options.mjs`）加载外部算子配置。
   - 在该版本提交并推送至远端后，可在 OpenChamber 2.7.2 中通过 GitHub 仓库根 URL 安装（仅支持仓库根与可选 `#<branch-or-tag>`，不支持子目录语法）：
     `https://github.com/littlekey/opencode-bcp.git`（或 `https://github.com/littlekey/opencode-bcp.git#<branch-or-tag>`）
   - 算子授权完全通过宿主/服务进程环境变量 `BCP_OPERATOR_OPTIONS=/absolute/private-operator/options.json` 指向扩展包与所有任务树（`taskScopes[].directory`）之外的规范化私有文件（其中 `policyFile` 同样须位于扩展包与所有任务树之外）。**自 2.2.0 起的默认模式**：未设置 `BCP_OPERATOR_OPTIONS`（无算子源）时，`bcp_save` 以零配置默认可用——连接自衍生（仅接受本进程唯一的回环 LISTEN socket，歧义即拒；凭据取自进程自身 `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`），归档范围固定为本项目 `.opencode/work/bcp-handoff/`，`taskId` 固定 `bcp-handoff`，无算子策略文件；原生 `read`/`bcp_save`/`edit` 权限断言与既有全部身份校验（fork 拒绝、父子/项目/目录全等）保持不变。env 已设置但文件缺失/损坏仍是硬拒绝（撤权永远不会翻转成默认开启）；跨项目、自定义任务根与 no-store 约束仍走算子文件通道。OpenChamber 2.7.2 的上游更新检查仅比较远端根 `package.json` 的更高 semver 版本号（不按普通 commit 触发），带 1 小时缓存，且需用户单独点击应用（无自动更新承诺）。
